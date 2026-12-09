@@ -3,11 +3,235 @@ import os
 
 # Translate table: '#' -> '0', everything else -> '1' (open cell).
 _T01 = bytes(48 if i == 35 else 49 for i in range(256))
-_CHUNK = 32  # window rows per extension step
+
+
+def _mask(grid, R, C):
+    """Open-cell mask, stride W=C+1, mirrored layout: bit
+    p(r,c) = (R-1-r)*W + (C-c) set iff cell (r,c) is open.
+    Column 0 of each stride row is a guard bit (always 0), so the
+    dilation ((f<<1)|(f>>1)|(f<<W)|(f>>W)) & avail never wraps."""
+    T = grid.translate(_T01)
+    mv = memoryview(T)
+    J = b'0'.join([mv[r * C:(r + 1) * C] for r in range(R)]) + b'0'
+    return int(J, 2)
+
+
+def _e_probe(o, R, C, e, cap):
+    """Windowed death probe: True if E's component dies within cap rounds."""
+    W = C + 1
+    er = e // W
+    lo = er - 8
+    if lo < 0: lo = 0
+    hi = er + 9
+    if hi > R: hi = R
+    wm = (1 << ((hi - lo) * W)) - 1
+    ow = (o >> (lo * W)) & wm
+    f = 1 << (e - lo * W)
+    avail = ow ^ f
+    frlo = frhi = er
+    for _ in range(cap):
+        if frlo == lo and lo > 0:
+            k = 16 if lo >= 16 else lo
+            lo -= k
+            f <<= k * W
+            avail <<= k * W
+            avail |= (o >> (lo * W)) & ((1 << (k * W)) - 1)
+        if frhi == hi - 1 and hi < R:
+            oldhi = hi
+            hi += 16
+            if hi > R: hi = R
+            avail |= ((o >> (oldhi * W)) & ((1 << ((hi - oldhi) * W)) - 1)) << ((oldhi - lo) * W)
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if not f:
+            return True
+        avail ^= f
+        if frlo > lo: frlo -= 1
+        if frhi < hi - 1: frhi += 1
+    return False
+
+
+def _bit_bfs(o, R, C, s, e, cap):
+    """Block-windowed bit-parallel BFS from s (24-round blocks, margin 26).
+    Returns distance or -1, or None if rounds exceed cap (caller falls
+    back to deque BFS). The window tracks the frontier band; visD records
+    visited bits in rows dropped from the window so re-extension never
+    resurrects visited cells."""
+    W = C + 1
+    sr = s // W
+    er = e // W
+    lo = sr - 26
+    if lo < 0: lo = 0
+    hi = sr + 27
+    if hi > R: hi = R
+    wm = (1 << ((hi - lo) * W)) - 1
+    ow = (o >> (lo * W)) & wm
+    f = 1 << (s - lo * W)
+    avail = ow ^ f
+    visD = 0
+    d = 0
+    M8 = (1 << (8 * W)) - 1
+    while True:
+        if d + 24 > cap:
+            while True:
+                d += 1
+                if d > cap: return None
+                f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+                if not f: return -1
+                if lo * W <= e < hi * W and (f >> (e - lo * W)) & 1:
+                    return d
+                avail ^= f
+                rmin = ((f & -f).bit_length() - 1) // W
+                rmax = (f.bit_length() - 1) // W
+                if rmin == 0 and lo > 0:
+                    k = 8 if lo >= 8 else lo
+                    lo -= k
+                    f <<= k * W; avail <<= k * W
+                    m = M8 if k == 8 else (1 << (k * W)) - 1
+                    avail |= ((o >> (lo * W)) & m) & ~((visD >> (lo * W)) & m)
+                if rmax == hi - lo - 1 and hi < R:
+                    oldhi = hi
+                    hi += 8
+                    if hi > R: hi = R
+                    kk = hi - oldhi
+                    m = M8 if kk == 8 else (1 << (kk * W)) - 1
+                    avail |= (((o >> (oldhi * W)) & m) & ~((visD >> (oldhi * W)) & m)) << ((oldhi - lo) * W)
+        rmin = ((f & -f).bit_length() - 1) // W
+        rmax = (f.bit_length() - 1) // W
+        bandlo = lo + rmin
+        bandhi = lo + rmax
+        newlo = bandlo - 26
+        if newlo < 0: newlo = 0
+        newhi = bandhi + 27
+        if newhi > R: newhi = R
+        if newlo > lo:
+            k = newlo - lo
+            m = (1 << (k * W)) - 1
+            visD |= (((o >> (lo * W)) & m) ^ (avail & m)) << (lo * W)
+            f >>= k * W; avail >>= k * W
+            lo = newlo
+        if newhi < hi:
+            m = (1 << ((hi - newhi) * W)) - 1
+            sh = (newhi - lo) * W
+            visD |= (((o >> (newhi * W)) & m) ^ ((avail >> sh) & m)) << (newhi * W)
+            hi = newhi
+            avail &= (1 << ((hi - lo) * W)) - 1
+        if newlo < lo:
+            k = lo - newlo
+            f <<= k * W; avail <<= k * W
+            m = (1 << (k * W)) - 1
+            avail |= ((o >> (newlo * W)) & m) & ~((visD >> (newlo * W)) & m)
+            lo = newlo
+        if newhi > hi:
+            m = (1 << ((newhi - hi) * W)) - 1
+            avail |= (((o >> (hi * W)) & m) & ~((visD >> (hi * W)) & m)) << ((hi - lo) * W)
+            hi = newhi
+        if bandlo - 24 <= er <= bandhi + 24:
+            ebit = (1 << (e - lo * W)) if lo * W <= e < hi * W else 0
+        else:
+            ebit = 0
+        d0 = d
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 1
+        if not f: return -1
+        avail ^= f
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 2
+        if not f: return -1
+        avail ^= f
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 3
+        if not f: return -1
+        avail ^= f
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 4
+        if not f: return -1
+        avail ^= f
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 5
+        if not f: return -1
+        avail ^= f
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 6
+        if not f: return -1
+        avail ^= f
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 7
+        if not f: return -1
+        avail ^= f
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 8
+        if not f: return -1
+        avail ^= f
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 9
+        if not f: return -1
+        avail ^= f
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 10
+        if not f: return -1
+        avail ^= f
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 11
+        if not f: return -1
+        avail ^= f
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 12
+        if not f: return -1
+        avail ^= f
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 13
+        if not f: return -1
+        avail ^= f
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 14
+        if not f: return -1
+        avail ^= f
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 15
+        if not f: return -1
+        avail ^= f
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 16
+        if not f: return -1
+        avail ^= f
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 17
+        if not f: return -1
+        avail ^= f
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 18
+        if not f: return -1
+        avail ^= f
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 19
+        if not f: return -1
+        avail ^= f
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 20
+        if not f: return -1
+        avail ^= f
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 21
+        if not f: return -1
+        avail ^= f
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 22
+        if not f: return -1
+        avail ^= f
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 23
+        if not f: return -1
+        avail ^= f
+        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+        if f & ebit: return d0 + 24
+        if not f: return -1
+        avail ^= f
+        d = d0 + 24
 
 
 def _deque_bfs(grid, R, C, s, e):
-    """Plain BFS on a wall-padded grid (no boundary checks in the loop)."""
+    """Plain BFS on a wall-padded grid (no boundary checks in the loop).
+    s, e are stride-C indices into grid."""
     W = C + 2
     pg = bytearray(b'#' * (W * (R + 2)))
     for r in range(R):
@@ -23,312 +247,67 @@ def _deque_bfs(grid, R, C, s, e):
     ap = q.append
     for u in q:
         du = dist[u] + 1
-        for v in (u - 1, u + 1, u - W, u + W):
-            if dist[v] < 0 and pg[v] != 35:
-                if v == ei:
-                    return du
-                dist[v] = du
-                ap(v)
-    return -1
-
-
-def _bit_full(o, R, C, s, e, limit):
-    """Bit-parallel BFS on the full grid. None if rounds exceed limit."""
-    full = (1 << (R * C)) - 1
-    if C == 1:
-        nf = nl = 0
-    else:
-        col0 = full // ((1 << C) - 1)
-        nf = full ^ col0
-        nl = full ^ (col0 << (C - 1))
-    ebit = 1 << e
-    f = 1 << s
-    avail = o ^ f
-    d = 0
-    while True:
-        d += 1
-        if d > limit:
-            return None
-        f = (((f & nl) << 1) | ((f & nf) >> 1) | (f << C) | (f >> C)) & avail
-        if f & ebit:
-            return d
-        if not f:
-            return -1
-        avail ^= f
-
-def _bidir_bfs(O, R, C, s, e, limit):
-    """Bidirectional bit-parallel BFS, each side on its own row window.
-    Strict alternation; None if total expansions exceed limit."""
-    sr = s // C
-    er = e // C
-    full = (1 << (R * C)) - 1
-    col0f = full // ((1 << C) - 1) if C > 1 else full
-
-    loA = sr - 16
-    if loA < 0:
-        loA = 0
-    hiA = sr + 17
-    if hiA > R:
-        hiA = R
-    fA = 1 << (s - loA * C)
-    vA = fA
-    dA = 0
-    frloA = frhiA = sr
-    wmA = (1 << ((hiA - loA) * C)) - 1
-    oA = (O >> (loA * C)) & wmA
-    if C == 1:
-        nfA = nlA = 0
-    else:
-        cA = col0f & wmA
-        nfA = wmA ^ cA
-        nlA = wmA ^ (cA << (C - 1))
-    avA = oA & ~vA
-
-    loB = er - 16
-    if loB < 0:
-        loB = 0
-    hiB = er + 17
-    if hiB > R:
-        hiB = R
-    fB = 1 << (e - loB * C)
-    vB = fB
-    dB = 0
-    frloB = frhiB = er
-    wmB = (1 << ((hiB - loB) * C)) - 1
-    oB = (O >> (loB * C)) & wmB
-    if C == 1:
-        nfB = nlB = 0
-    else:
-        cB = col0f & wmB
-        nfB = wmB ^ cB
-        nlB = wmB ^ (cB << (C - 1))
-    avB = oB & ~vB
-
-    total = 0
-    while True:
-        # --- expand A ---
-        if frloA == loA and loA > 0:
-            k = _CHUNK if loA >= _CHUNK else loA
-            loA -= k
-            fA <<= k * C
-            vA <<= k * C
-            wmA = (1 << ((hiA - loA) * C)) - 1
-            oA = (O >> (loA * C)) & wmA
-            if C > 1:
-                cA = col0f & wmA
-                nfA = wmA ^ cA
-                nlA = wmA ^ (cA << (C - 1))
-            avA = oA & ~vA
-        if frhiA == hiA - 1 and hiA < R:
-            hiA += _CHUNK
-            if hiA > R:
-                hiA = R
-            wmA = (1 << ((hiA - loA) * C)) - 1
-            oA = (O >> (loA * C)) & wmA
-            if C > 1:
-                cA = col0f & wmA
-                nfA = wmA ^ cA
-                nlA = wmA ^ (cA << (C - 1))
-            avA = oA & ~vA
-        total += 1
-        if total > limit:
-            return None
-        newA = (((fA & nlA) << 1) | ((fA & nfA) >> 1) | (fA << C) | (fA >> C)) & avA
-        dA += 1
-        if not newA:
-            return -1
-        if frloA > loA:
-            frloA -= 1
-        if frhiA < hiA - 1:
-            frhiA += 1
-        if frloA <= frhiB and frloB <= frhiA:
-            sh = (loA - loB) * C
-            nb = (newA << sh) if sh >= 0 else (newA >> -sh)
-            if nb & fB:
-                return dA + dB
-            if nb & vB:
-                return dA + dB - 1
-        vA |= newA
-        avA ^= newA
-        fA = newA
-        # --- expand B ---
-        if frloB == loB and loB > 0:
-            k = _CHUNK if loB >= _CHUNK else loB
-            loB -= k
-            fB <<= k * C
-            vB <<= k * C
-            wmB = (1 << ((hiB - loB) * C)) - 1
-            oB = (O >> (loB * C)) & wmB
-            if C > 1:
-                cB = col0f & wmB
-                nfB = wmB ^ cB
-                nlB = wmB ^ (cB << (C - 1))
-            avB = oB & ~vB
-        if frhiB == hiB - 1 and hiB < R:
-            hiB += _CHUNK
-            if hiB > R:
-                hiB = R
-            wmB = (1 << ((hiB - loB) * C)) - 1
-            oB = (O >> (loB * C)) & wmB
-            if C > 1:
-                cB = col0f & wmB
-                nfB = wmB ^ cB
-                nlB = wmB ^ (cB << (C - 1))
-            avB = oB & ~vB
-        total += 1
-        if total > limit:
-            return None
-        newB = (((fB & nlB) << 1) | ((fB & nfB) >> 1) | (fB << C) | (fB >> C)) & avB
-        dB += 1
-        if not newB:
-            return -1
-        if frloB > loB:
-            frloB -= 1
-        if frhiB < hiB - 1:
-            frhiB += 1
-        if frloB <= frhiA and frloA <= frhiB:
-            sh = (loB - loA) * C
-            nb = (newB << sh) if sh >= 0 else (newB >> -sh)
-            if nb & fA:
-                return dB + dA
-            if nb & vA:
-                return dB + dA - 1
-        vB |= newB
-        avB ^= newB
-        fB = newB
-
-
-def _contract_bfs(grid, R, C, s, e):
-    """Shortest path via corridor contraction: nodes are cells whose
-    degree is not 2 (plus S and E); edges are deg-2 corridor lengths.
-    Exact on any grid graph; used only for near-junction-free mazes."""
-    from heapq import heappush, heappop
-    W = C + 2
-    H = R + 2
-    pg = bytearray(b'#' * (W * H))
-    for r in range(R):
-        a = (r + 1) * W + 1
-        pg[a:a + C] = grid[r * C:(r + 1) * C]
-    sr, sc = divmod(s, C)
-    er, ec = divmod(e, C)
-    si = (sr + 1) * W + sc + 1
-    ei = (er + 1) * W + ec + 1
-    o = int(bytes(pg).translate(_T01)[::-1], 2)
-    n = W * H
-    full = (1 << n) - 1
-    col0 = full // ((1 << W) - 1)
-    nf = full ^ col0
-    nl = full ^ (col0 << (W - 1))
-    hasL = (o << 1) & nf
-    hasR = (o >> 1) & nl
-    hasU = (o << W) & full
-    hasD = o >> W
-    deg2 = ((hasL & hasR & ~hasU & ~hasD) | (hasU & hasD & ~hasL & ~hasR)
-            | (hasL & hasU & ~hasR & ~hasD) | (hasL & hasD & ~hasR & ~hasU)
-            | (hasR & hasU & ~hasL & ~hasD) | (hasR & hasD & ~hasL & ~hasU))
-    nodes_mask = (o & ~deg2) | (1 << si) | (1 << ei)
-    node_id = {}
-    nodes = []
-    m = nodes_mask
-    while m:
-        b = m & -m
-        idx = b.bit_length() - 1
-        node_id[idx] = len(nodes)
-        nodes.append(idx)
-        m ^= b
-    adj = [[] for _ in nodes]
-    marked = bytearray(n)
-    for ui, u in enumerate(nodes):
-        for v in (u - 1, u + 1, u - W, u + W):
-            if pg[v] == 35:
-                continue
-            vi = node_id.get(v)
-            if vi is not None:
-                if vi > ui:
-                    adj[ui].append((vi, 1))
-                    adj[vi].append((ui, 1))
-                continue
-            if marked[v]:
-                continue
-            prev = u
-            cur = v
-            length = 1
-            marked[cur] = 1
-            while cur not in node_id:
-                for w in (cur - 1, cur + 1, cur - W, cur + W):
-                    if w != prev and pg[w] != 35:
-                        prev, cur = cur, w
-                        break
-                length += 1
-                if cur not in node_id:
-                    marked[cur] = 1
-            wi = node_id[cur]
-            if wi != ui:
-                adj[ui].append((wi, length))
-                adj[wi].append((ui, length))
-    s_id = node_id[si]
-    e_id = node_id[ei]
-    dist = [-1] * len(nodes)
-    dist[s_id] = 0
-    pq = [(0, s_id)]
-    while pq:
-        du, u = heappop(pq)
-        if u == e_id:
-            return du
-        if du != dist[u]:
-            continue
-        for vi, w in adj[u]:
-            nd = du + w
-            if dist[vi] < 0 or nd < dist[vi]:
-                dist[vi] = nd
-                heappush(pq, (nd, vi))
+        v = u - 1
+        if dist[v] < 0 and pg[v] != 35:
+            if v == ei:
+                return du
+            dist[v] = du
+            ap(v)
+        v = u + 1
+        if dist[v] < 0 and pg[v] != 35:
+            if v == ei:
+                return du
+            dist[v] = du
+            ap(v)
+        v = u - W
+        if dist[v] < 0 and pg[v] != 35:
+            if v == ei:
+                return du
+            dist[v] = du
+            ap(v)
+        v = u + W
+        if dist[v] < 0 and pg[v] != 35:
+            if v == ei:
+                return du
+            dist[v] = du
+            ap(v)
     return -1
 
 
 def solve_maze(grid, R, C):
     """grid: bytes of length R*C over {'.', '#', 'S', 'E'}.
     Returns min 4-directional steps S->E, or -1."""
-    s = grid.find(b'S')
-    e = grid.find(b'E')
-    if s < 0 or e < 0:
+    s0 = grid.find(b'S')
+    e0 = grid.find(b'E')
+    if s0 < 0 or e0 < 0:
         return -1
-    if s == e:
+    if s0 == e0:
         return 0
-    # Bit i (i = r*C + c) set iff cell i is open.
-    o = int(grid.translate(_T01)[::-1], 2)
+    W = C + 1
+    o = _mask(grid, R, C)
+    sr, sc = divmod(s0, C)
+    er, ec = divmod(e0, C)
+    s = (R - 1 - sr) * W + (C - sc)
+    e = (R - 1 - er) * W + (C - ec)
     n = R * C
     oc = o.bit_count()
-    limit = oc // 10 + 32
     if n <= 1500:
-        r = _bit_full(o, R, C, s, e, limit)
-        return r if r is not None else _deque_bfs(grid, R, C, s, e)
-    jc_dense = False
-    if n > 1500:
-        full = (1 << n) - 1
-        if C == 1:
-            nf = nl = 0
-        else:
-            col0 = full // ((1 << C) - 1)
-            nf = full ^ col0
-            nl = full ^ (col0 << (C - 1))
-        hasL = (o << 1) & nf
-        hasR = (o >> 1) & nl
-        hasU = (o << C) & full
-        hasD = o >> C
-        deg3 = (hasL & hasR & (hasU | hasD)) | (hasU & hasD & (hasL | hasR))
-        jc = (deg3 & o).bit_count()
-        jc_dense = jc * 5 >= oc * 3
-        if jc * 40 < oc:
-            return _contract_bfs(grid, R, C, s, e)
-        if jc * 12 < oc:
-            return _deque_bfs(grid, R, C, s, e)
-    sr, sc = divmod(s, C)
-    er, ec = divmod(e, C)
-    if R > 64 and jc_dense and abs(sr - er) + abs(sc - ec) > 12:
-        r = _bidir_bfs(o, R, C, s, e, limit)
-    else:
-        r = _bit_full(o, R, C, s, e, limit)
-    return r if r is not None else _deque_bfs(grid, R, C, s, e)
+        r = _bit_bfs(o, R, C, s, e, oc + 64)
+        return r if r is not None else _deque_bfs(grid, R, C, s0, e0)
+    # Junction density via bit-parallel degree>=3 detection:
+    # corridor mazes (few junctions) go to deque BFS.
+    hasL = o & (o << 1)
+    hasR = o & (o >> 1)
+    hasU = o & (o << W)
+    hasD = o & (o >> W)
+    deg3 = (hasL & hasR & (hasU | hasD)) | (hasU & hasD & (hasL | hasR))
+    jc = deg3.bit_count()
+    if jc * 12 < oc:
+        return _deque_bfs(grid, R, C, s0, e0)
+    if abs(sr - er) + abs(sc - ec) > 24 and _e_probe(o, R, C, e, 32):
+        return -1
+    r = _bit_bfs(o, R, C, s, e, oc // 3 + 128)
+    return r if r is not None else _deque_bfs(grid, R, C, s0, e0)
 
 
 def main():
@@ -345,6 +324,7 @@ def main():
     toks = data.split()
     out = []
     ap = out.append
+    sm = solve_maze
     if toks:
         T = int(toks[0])
         i = 1
@@ -354,7 +334,7 @@ def main():
             i += 2
             grid = b''.join(toks[i:i + R])
             i += R
-            ap(str(solve_maze(grid, R, C)))
+            ap(str(sm(grid, R, C)))
     with open(outp, 'w') as fh:
         fh.write('\n'.join(out) + ('\n' if out else ''))
 
