@@ -1,108 +1,129 @@
 import sys, os
 
-# Maze v7: subtractive redesign of the v4 bit-BFS solver.
-# Parse by byte offsets, mask via one C-level translate+int(,2),
-# windowed bit BFS core (block 12 / margin 12), probe folded into the
-# core with a cap, deque fallback on the padded block layout.
-# Imports are sys/os only; no clocks, no randomness: byte-identical
-# output across runs.
-
 _TT = bytes.maketrans(b'.SE#\n', b'11100')
 _TV = bytes.maketrans(b'.SE#\n', b'\x00\x00\x00\x01\x01')
-_M = 12  # window margin in rows; block rounds per adjust = _M
+_B = 12
+_M = 12
+_T = 40
 
 
-def _bit(o, R, C, s, e, cap, ab=0):
+def _bi(o, R, C, s, e, cap):
     W = C + 1
-    sr = s // W
-    er = e // W
-    lo = sr - _M
-    if lo < 0:
-        lo = 0
-    hi = sr + _M + 1
-    if hi > R:
-        hi = R
-    ow = (o >> (lo * W)) & ((1 << ((hi - lo) * W)) - 1)
-    f = 1 << (s - lo * W)
-    avail = ow ^ f
-    visD = 0
-    d = 0
+    # side state: [lo, hi, f, avail, vis(full), d, vlo, vhi]
+    A = [0, 0, 0, 0, 1 << s, 0, 0, 0]
+    B = [0, 0, 0, 0, 1 << e, 0, 0, 0]
+    for X, p in ((A, s), (B, e)):
+        r = p // W
+        lo = r - _M
+        if lo < 0:
+            lo = 0
+        hi = r + _M + 1
+        if hi > R:
+            hi = R
+        X[0] = lo
+        X[1] = hi
+        X[2] = 1 << (p - lo * W)
+        X[3] = ((o >> (lo * W)) & ((1 << ((hi - lo) * W)) - 1)) ^ X[2]
+        X[6] = r
+        X[7] = r
     while True:
-        rmin = ((f & -f).bit_length() - 1) // W
-        rmax = (f.bit_length() - 1) // W
-        bandlo = lo + rmin
-        bandhi = lo + rmax
-        newlo = bandlo - 12
-        if newlo < 0:
-            newlo = 0
-        newhi = bandhi + 13
-        if newhi > R:
-            newhi = R
-        if newlo > lo:
-            k = newlo - lo
-            m = (1 << (k * W)) - 1
-            visD |= ((ow & m) ^ (avail & m)) << (lo * W)
-            ow >>= k * W
-            avail >>= k * W
-            f >>= k * W
-            lo = newlo
-        if newhi < hi:
-            m = (1 << ((hi - newhi) * W)) - 1
-            sh = (newhi - lo) * W
-            visD |= (((ow >> sh) & m) ^ ((avail >> sh) & m)) << (newhi * W)
-            wm = (1 << ((newhi - lo) * W)) - 1
-            ow &= wm
-            avail &= wm
-            hi = newhi
-        if newlo < lo:
-            k = lo - newlo
-            m = (1 << (k * W)) - 1
-            sl = (o >> (newlo * W)) & m
-            f <<= k * W
-            avail = (avail << (k * W)) | (sl & ~((visD >> (newlo * W)) & m))
-            ow = (ow << (k * W)) | sl
-            lo = newlo
-        if newhi > hi:
-            m = (1 << ((newhi - hi) * W)) - 1
-            sl = (o >> (hi * W)) & m
-            sh = (hi - lo) * W
-            avail |= (sl & ~((visD >> (hi * W)) & m)) << sh
-            ow |= sl << sh
-            hi = newhi
-        ebit = (1 << (e - lo * W)) if bandlo - 12 <= er <= bandhi + 12 else 0
-        d0 = d
-        if ebit:
-            for i in range(1, 13):
-                f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
-                if f & ebit:
-                    return d0 + i
-                avail ^= f
+        pa = A[2].bit_count()
+        pb = B[2].bit_count()
+        if pa <= pb:
+            X, Y = A, B
         else:
-            for i in range(1, 13):
-                f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
-                avail ^= f
-        if not f:
-            return -1
-        d = d0 + 12
-        if d >= cap:
-            return None
-        if ab and d == 24 and f.bit_count() > 20:
-            return None
-
-
-def _plain(o, W, s, e):
-    f = 1 << s
-    avail = o ^ f
-    ebit = 1 << e
-    d = 0
-    while True:
-        d += 1
-        f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
-        if f & ebit:
-            return d
-        if not f:
-            return -1
-        avail ^= f
+            X, Y = B, A
+        reps = 4 if pa > _T and pb > _T else 1
+        for _r in range(reps):
+            lo, hi, f, avail, vis, d, vlo, vhi = X
+            if lo == 0 and hi == R:
+                vlo = 0
+                vhi = R - 1
+            else:
+                bandlo = lo + ((f & -f).bit_length() - 1) // W
+                bandhi = lo + (f.bit_length() - 1) // W
+                if bandlo - _B < vlo:
+                    vlo = bandlo - _B
+                    if vlo < 0:
+                        vlo = 0
+                if bandhi + _B > vhi:
+                    vhi = bandhi + _B
+                    if vhi > R - 1:
+                        vhi = R - 1
+                newlo = bandlo - _M
+                if newlo < 0:
+                    newlo = 0
+                newhi = bandhi + _M + 1
+                if newhi > R:
+                    newhi = R
+                if newlo != lo or newhi != hi:
+                    sh = (lo - newlo) * W
+                    lo = newlo
+                    hi = newhi
+                    m = (1 << ((hi - lo) * W)) - 1
+                    f = (f << sh) if sh > 0 else (f >> -sh)
+                    avail = ((o >> (lo * W)) & m) & ~((vis >> (lo * W)) & m)
+            dy = Y[5]
+            if lo <= Y[7] and Y[6] < hi:
+                if lo == 0 and hi == R:
+                    ovw = Y[4]
+                else:
+                    ovw = (Y[4] >> (lo * W)) & ((1 << ((hi - lo) * W)) - 1)
+                for b0 in (0, 4, 8):
+                    f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+                    if f & ovw:
+                        return d + b0 + 1 + dy
+                    if not f:
+                        return -1
+                    avail ^= f
+                    f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+                    if f & ovw:
+                        return d + b0 + 2 + dy
+                    if not f:
+                        return -1
+                    avail ^= f
+                    f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+                    if f & ovw:
+                        return d + b0 + 3 + dy
+                    if not f:
+                        return -1
+                    avail ^= f
+                    f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+                    if f & ovw:
+                        return d + b0 + 4 + dy
+                    if not f:
+                        return -1
+                    avail ^= f
+            else:
+                for b0 in (0, 4, 8):
+                    f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+                    if not f:
+                        return -1
+                    avail ^= f
+                    f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+                    if not f:
+                        return -1
+                    avail ^= f
+                    f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+                    if not f:
+                        return -1
+                    avail ^= f
+                    f = ((f << 1) | (f >> 1) | (f << W) | (f >> W)) & avail
+                    if not f:
+                        return -1
+                    avail ^= f
+            X[0] = lo
+            X[1] = hi
+            X[2] = f
+            X[3] = avail
+            X[4] = vis | (f << (lo * W))
+            X[5] = d + _B
+            X[6] = vlo
+            X[7] = vhi
+            if X[5] + dy > cap:
+                return None
+            if f.bit_count() > Y[2].bit_count():
+                break
 
 
 def _deque(block, R, C):
@@ -151,14 +172,10 @@ def solve(block, R, C):
     tot = len(block)
     s = tot - 1 - si
     e = tot - 1 - ei
-    if s == e:
-        return 0
     o = int(block.translate(_TT), 2)
     W = C + 1
     n = R * C
     oc = o.bit_count()
-    if n <= 1500:
-        return _plain(o, W, s, e)
     if oc * 3 < n * 2:
         hasL = o & (o << 1)
         hasR = o & (o >> 1)
@@ -167,10 +184,7 @@ def solve(block, R, C):
         jc = ((hasL & hasR & (hasU | hasD)) | (hasU & hasD & (hasL | hasR))).bit_count()
         if jc * 12 < oc:
             return _deque(block, R, C)
-    r = _bit(o, R, C, e, s, 36, 1)
-    if r is not None:
-        return r
-    r = _bit(o, R, C, s, e, oc // 3 + 128)
+    r = _bi(o, R, C, s, e, oc // 3 + 128)
     return r if r is not None else _deque(block, R, C)
 
 
