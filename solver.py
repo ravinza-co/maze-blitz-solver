@@ -65,6 +65,7 @@ def _eng(o, R, C, s, e, mode, MP, A0=None, B0=None):
     RB = range(1, BB + 1)
     RB2 = range(0, BB, 2)
     X, Y = A, B
+    ovc = {}
     lo, hi, f, avail, visD, d, vlo, vhi, ow, pc, pc12 = A
     while True:
         if mode == 0:
@@ -109,7 +110,11 @@ def _eng(o, R, C, s, e, mode, MP, A0=None, B0=None):
         elif mode:
             ovw = 1 << (e - lw)
         else:
-            ovw = (Y[4] | ((Y[8] ^ Y[3]) << (Y[0] * W))) >> lw
+            ck = (id(Y), dy)
+            vg = ovc.get(ck)
+            if vg is None:
+                vg = ovc[ck] = Y[4] | ((Y[8] ^ Y[3]) << (Y[0] * W))
+            ovw = vg >> lw
         if ovw:
             for i in RB:
                 f = (f << 1 | f >> 1 | f << W | f >> W) & avail
@@ -211,6 +216,7 @@ def _engc(avB, avW, lB, lW, Wp, R, sb, sbit, eb, ebit, sr, er, mode, MP, A0=None
     else:
         B = _mkc(avB, avW, lB, lW, Wp, R, er, ebit, eb, BB)
     X, Y = A, B
+    ovc = {}
     lo, hi, f, aB, aW, vB, vW, d, vlo, vhi, owB, owW, pc, pc12, obB, obW, fb = A
     while True:
         if mode == 0:
@@ -266,8 +272,11 @@ def _engc(avB, avW, lB, lW, Wp, R, sb, sbit, eb, ebit, sr, er, mode, MP, A0=None
                 ovB = 0
                 ovW = 1 << (ebit - obW)
         else:
-            ovB = (Y[5] | ((Y[10] ^ Y[3]) << Y[14])) >> obB
-            ovW = (Y[6] | ((Y[11] ^ Y[4]) << Y[15])) >> obW
+            ck = (id(Y), dy, obB, obW)
+            ov = ovc.get(ck)
+            if ov is None:
+                ov = ovc[ck] = ((Y[5] | ((Y[10] ^ Y[3]) << Y[14])) >> obB, (Y[6] | ((Y[11] ^ Y[4]) << Y[15])) >> obW)
+            ovB, ovW = ov
         if fb == 0:
             avC, avN = aB, aW
             ovC, ovN = ovB, ovW
@@ -745,6 +754,9 @@ def solve(block, R, C):
             if N2 <= 450 and oc >= 6 * N2 and straight.bit_count() >= 12 * N2:
                 return _contract2(block, R, C, si, ei, oc, M2, o, e)
         if jc * 12 < oc or (jc * 4 > oc and hasR.bit_count() + hasD.bit_count() - oc <= 7):
+            if manh > 48 and oc >= 1500 and jc * 18 >= oc:
+                avB, avW, lB, lW, Wp, sb, sbit, eb, ebit = _boards(t, R, C, W, si, ei)
+                return _engc(avB, avW, lB, lW, Wp, R, sb, sbit, eb, ebit, sr, er, 0 if jc * 14 >= oc else 2, manh)[0]
             return _deque(block, R, C, si, ei)
     # 3. Dense gate: the segment engine.  Segment counts on o (~5 us)
     #    arbitrate segment vs checkerboard; both engines and the X4
